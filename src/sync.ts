@@ -1,0 +1,511 @@
+import * as core from '@actions/core';
+import ejs from 'ejs';
+import type { PatternConfig, SettingsConfig } from './config.js';
+import {
+  GH_REPOSITORY,
+  GH_RUN_ID,
+  GH_RUN_NUMBER,
+  GH_SERVER,
+  GH_WORKFLOW,
+  PR_FOOTER,
+  defaultEntryConfig,
+} from './constants.js';
+import { ContextError, rethrow } from './errors.js';
+import {
+  MergeResult,
+  type Commit,
+  type CommitFile,
+  type CommitFileMode,
+  type CommitSignature,
+  type GitCommit,
+  type GitHubRepository,
+  type GitHubRepositoryCommitParams,
+  type GitHubRepositoryCreateTreeParams,
+  type PullRequest,
+} from './github.js';
+import { info, json, logFailure } from './log.js';
+import { hasFiles, hasSameOtherFiles } from './tree.js';
+import { convertValidBranchName, merge, splitCommitMessage } from './utils.js';
+
+/**
+ * The configuration of a pattern: the defaults, overridden by `settings`,
+ * overridden by the pattern itself.
+ */
+export const resolveEntryConfig = (settings: SettingsConfig | undefined, entry: PatternConfig) =>
+  merge(
+    defaultEntryConfig,
+    merge(
+      {
+        commit: settings?.commit ?? {},
+        branch: settings?.branch ?? {},
+        pull_request: settings?.pull_request ?? {},
+      },
+      {
+        commit: entry.commit ?? {},
+        branch: entry.branch ?? {},
+        pull_request: entry.pull_request ?? {},
+      },
+    ),
+  );
+
+export type EntryConfig = ReturnType<typeof resolveEntryConfig>;
+
+const renderIn =
+  (context: string) =>
+  (template: string, data: Record<string, unknown>): string => {
+    try {
+      return ejs.render(template, data);
+    } catch (e) {
+      throw new ContextError(context, e);
+    }
+  };
+
+export type SyncFile = {
+  from: string;
+  to: string;
+  mode: CommitFileMode;
+  content: string;
+};
+
+export type SyncDeleteFile = {
+  path: string;
+  type: string;
+};
+
+export type SyncRepositoryParams = {
+  repo: GitHubRepository;
+  /** The repository as written in the configuration. */
+  name: string;
+  /** The index of the pattern in the configuration. */
+  index: number;
+  config: EntryConfig;
+  files: SyncFile[];
+  deleteFiles: SyncDeleteFile[];
+  sign: CommitSignature | null;
+};
+
+export type SyncRepositoryResult = {
+  pullRequestUrl: string;
+  /** The files the pull request changes or deletes. */
+  syncedFiles: string[];
+};
+
+/**
+ * Whether the existing pull request's head may stay as it is when it has the
+ * synced content: with `force`, it must be a single commit on the base; with
+ * `sign`, it must be verified, as every commit the action creates is.
+ */
+const canKeepHead = ({
+  head,
+  pr,
+  force,
+  sign,
+}: {
+  head: GitCommit;
+  pr: PullRequest;
+  force: boolean;
+  sign: CommitSignature | null;
+}) => (!force || (head.parents.length === 1 && head.parents[0] === pr.base.sha)) && (sign === null || head.verified);
+
+type HasSyncedContentParams = {
+  repo: GitHubRepository;
+  /** The commit or tree compared. */
+  head: string;
+  /** The commit the files are written onto, or null when it is `head` itself. */
+  base: string | null;
+  files: CommitFile[];
+  deletePaths: string[];
+};
+
+/**
+ * Whether writing the files onto `base` and deleting the paths gives the tree
+ * of `head`, read from tree listings without writing anything. Returns null
+ * when GitHub truncates a listing, as it does for a very large tree.
+ */
+const hasSyncedContent = async ({
+  repo,
+  head,
+  base,
+  files,
+  deletePaths,
+}: HasSyncedContentParams): Promise<boolean | null> => {
+  const headTree = await repo.getTree(head);
+  if (headTree.truncated) {
+    return null;
+  }
+  if (!hasFiles(headTree, files, deletePaths)) {
+    return false;
+  }
+  if (base === null) {
+    return true;
+  }
+  const baseTree = await repo.getTree(base);
+  if (baseTree.truncated) {
+    return null;
+  }
+  return hasSameOtherFiles(baseTree, headTree, files, deletePaths);
+};
+
+type CommitUnlessSyncedParams = GitHubRepositoryCreateTreeParams &
+  Omit<GitHubRepositoryCommitParams, 'tree'> & {
+    repo: GitHubRepository;
+    /** The existing pull request's head, when it may stay as it is. */
+    head: GitCommit | null;
+  };
+
+/**
+ * Commits the files onto `parent` and moves the branch to the commit, unless
+ * `head` already has the tree that would produce. Then nothing is pushed, and
+ * the head is returned with `created: false`.
+ */
+const commitUnlessSynced = async ({
+  repo,
+  head,
+  parent,
+  files,
+  deleteFiles,
+  ...params
+}: CommitUnlessSyncedParams): Promise<{ commit: Commit; created: boolean }> => {
+  const tree = await repo.createTree({ parent, files, deleteFiles });
+
+  if (head !== null && head.tree === tree) {
+    return { commit: head, created: false };
+  }
+
+  return { commit: await repo.commit({ ...params, parent, tree }), created: true };
+};
+
+/**
+ * Commits the files to the pattern's branch of one repository and opens or
+ * updates its pull request. When the branch ends up with no difference from
+ * the base, closes the existing pull request, deletes the branch, and returns
+ * null. Without a pull request, when the base branch already has the synced
+ * content, returns null without writing anything.
+ */
+export const syncRepository = async ({
+  repo,
+  name,
+  index,
+  config: cfg,
+  files,
+  deleteFiles,
+  sign,
+}: SyncRepositoryParams): Promise<SyncRepositoryResult | null> => {
+  const id = `patterns.${index} ${name}`;
+
+  const branch = renderIn(`${id} - Render branch name error: `)(cfg.branch.format, {
+    prefix: cfg.branch.prefix,
+    repository: convertValidBranchName(GH_REPOSITORY),
+    index,
+  });
+
+  info('Repository', name);
+  info('Branch', branch);
+
+  // Find existing PR
+  const existingPr = await repo
+    .findExistingPullRequestByBranch(branch)
+    .catch(rethrow(`${id} - Find existing pull request error: `));
+  core.debug(`existing pull request: ${json(existingPr)}`);
+
+  const renderCommitMessage = renderIn(`${id} - Render commit message error: `);
+  const message = renderCommitMessage(cfg.commit.format, {
+    prefix: cfg.commit.prefix,
+    subject: renderCommitMessage(cfg.commit.subject, {
+      repository: GH_REPOSITORY,
+      index,
+    }),
+    repository: GH_REPOSITORY,
+    index,
+  });
+  const commitFiles: CommitFile[] = files.map((file) => ({
+    path: file.to,
+    mode: file.mode,
+    content: file.content,
+  }));
+  const deletePaths = deleteFiles.map((deleteFile) => deleteFile.path);
+  const checkError = rethrow(`${id} - Check synced content error: `);
+  const logTruncated = (synced: boolean | null) => {
+    if (synced === null) {
+      info('Synced Content', 'Unknown — the tree is too large to list, so the files are written to compare them.');
+    }
+  };
+
+  const commitOnto = (parent: string, head: GitCommit | null) =>
+    commitUnlessSynced({
+      repo,
+      head,
+      parent,
+      branch,
+      message,
+      force: cfg.pull_request.force,
+      sign,
+      files: commitFiles,
+      deleteFiles: deleteFiles.map((deleteFile) => ({
+        path: deleteFile.path,
+        mode: deleteFile.type === 'directory' ? '040000' : '100644',
+        type: deleteFile.type === 'directory' ? 'tree' : 'blob',
+        sha: null,
+      })),
+    }).catch((e: unknown) => {
+      core.info(
+        'If pushing to .github/workflows, make sure the github token has the "workflow" scope. See: https://github.com/wadackel/files-sync-action?tab=readme-ov-file#authentication',
+      );
+      return rethrow(`${id} - Commit error: `)(e);
+    });
+
+  // Read whether the content is already there, then commit files unless it is
+  let parent: string;
+  let commit: Commit;
+  let created: boolean;
+  if (existingPr !== null) {
+    parent = cfg.pull_request.force ? existingPr.base.sha : existingPr.head.sha;
+    info('Existing Pull Request', existingPr.html_url);
+    info('Branch SHA', parent);
+
+    const head = await repo.getCommit(existingPr.head.sha).catch(checkError);
+    const keptHead = canKeepHead({ head, pr: existingPr, force: cfg.pull_request.force, sign }) ? head : null;
+    const synced =
+      keptHead !== null &&
+      (await hasSyncedContent({
+        repo,
+        head: keptHead.tree,
+        base: cfg.pull_request.force ? existingPr.base.sha : null,
+        files: commitFiles,
+        deletePaths,
+      }).catch(checkError));
+    logTruncated(synced);
+
+    ({ commit, created } = synced === true ? { commit: head, created: false } : await commitOnto(parent, keptHead));
+  } else {
+    const base = await repo.getBaseBranch().catch(checkError);
+    const synced = await hasSyncedContent({ repo, head: base.sha, base: null, files: commitFiles, deletePaths }).catch(
+      checkError,
+    );
+    if (synced === true) {
+      info('Branch SHA', base.sha);
+      info('Commit SHA', base.sha);
+      info('Commit', 'Skipped — the base branch already has the synced content.');
+      info('Changed Files', '0');
+      info('Status', 'Skipping — no changes detected.');
+      return null;
+    }
+    logTruncated(synced);
+
+    const b = await repo.createBranch(branch).catch(rethrow(`${id} - Create branch error: `));
+    parent = b.sha;
+    info('Branch SHA', parent);
+    ({ commit, created } = await commitOnto(parent, null));
+  }
+  core.debug(`commit: ${json(commit)}`);
+  info('Commit SHA', commit.sha);
+  if (created) {
+    info('Commit', `"${commit.message}"`);
+  } else {
+    info('Commit', 'Skipped — the pull request branch already has the synced content.');
+  }
+
+  const diff = await repo
+    .compareCommits(existingPr !== null ? existingPr.base.sha : parent, commit.sha)
+    .catch(rethrow(`${id} - Compare commits error: `));
+  core.debug(`diff: ${json(diff)}`);
+  info('Changed Files', String(diff.length));
+
+  // If there are no differences, close any existing PR and delete the branch.
+  if (diff.length === 0) {
+    info('Status', 'Skipping — no changes detected.');
+
+    if (existingPr !== null) {
+      await repo.closePullRequest(existingPr.number).catch(rethrow(`${id} - Close pull request error: `));
+      core.debug(`${name}: #${existingPr.number} closed`);
+    }
+
+    await repo.deleteBranch(branch).catch(rethrow(`${id} - Delete branch error: `));
+    core.debug(`${name}: branch "${branch}" deleted`);
+    return null;
+  }
+
+  // Create Pull Request
+  const renderPullRequest = renderIn(`${id} - Render pull request error: `);
+  const pr = await repo
+    .createOrUpdatePullRequest({
+      number: existingPr?.number ?? null,
+      title: renderPullRequest(cfg.pull_request.title, {
+        repository: GH_REPOSITORY,
+        index,
+      }),
+      body: renderPullRequest([cfg.pull_request.body, PR_FOOTER].join('\n'), {
+        github: GH_SERVER,
+        repository: GH_REPOSITORY,
+        workflow: GH_WORKFLOW,
+        run: {
+          id: GH_RUN_ID,
+          number: GH_RUN_NUMBER,
+          url: `${GH_SERVER}/${GH_REPOSITORY}/actions/runs/${GH_RUN_ID}`,
+        },
+        changes: diff
+          .filter((d) => d.status !== 'removed')
+          .map((d) => ({
+            from: files.find((f) => f.to === d.filename)?.from,
+            to: d.filename,
+          })),
+        deleted: diff
+          .filter((d) => d.status === 'removed')
+          .map((d) => ({
+            path: d.filename,
+          })),
+        index,
+      }),
+      branch,
+    })
+    .catch(rethrow(`${id} - Create(Update) pull request error: `));
+  core.debug(`pull request: ${json(pr)}`);
+  info('Pull Request', pr.html_url);
+
+  // Add labels
+  if (cfg.pull_request.labels.length > 0) {
+    await repo.addPullRequestLabels(pr.number, cfg.pull_request.labels).catch(rethrow(`${id} - Add labels error: `));
+    info('Labels', cfg.pull_request.labels.join(', '));
+  } else {
+    info('Labels', 'None');
+  }
+
+  // Add reviewers
+  if (cfg.pull_request.reviewers.length > 0) {
+    await repo
+      .addPullRequestReviewers(pr.number, cfg.pull_request.reviewers)
+      .catch(rethrow(`${id} - Add reviewers error: `));
+    info('Reviewers', cfg.pull_request.reviewers.join(', '));
+  } else {
+    info('Reviewers', 'None');
+  }
+
+  // Add assignees
+  if (cfg.pull_request.assignees.length > 0) {
+    await repo
+      .addPullRequestAssignees(pr.number, cfg.pull_request.assignees)
+      .catch(rethrow(`${id} - Add assignees error: `));
+    info('Assignees', cfg.pull_request.assignees.join(', '));
+  } else {
+    info('Assignees', 'None');
+  }
+
+  // Merge
+  const mergeCfg = cfg.pull_request.merge;
+  if (mergeCfg.mode !== 'disabled') {
+    // Prepare message
+    let commitHeadline = null;
+    let commitBody = null;
+
+    const cc = mergeCfg.commit;
+    if (cc.format) {
+      const renderMergeMessage = renderIn(`${id} - Render merge commit message error: `);
+      const message = renderMergeMessage(cc.format, {
+        prefix: cc.prefix ?? '',
+        subject: cc.subject
+          ? renderMergeMessage(cc.subject, {
+              repository: GH_REPOSITORY,
+              index,
+            })
+          : '',
+        repository: GH_REPOSITORY,
+        index,
+      });
+
+      // Merge commit specifically needs headline to be separate
+      ({ headline: commitHeadline, body: commitBody } = splitCommitMessage(message));
+    }
+
+    // Run merge
+    const mergeRes = await repo
+      .mergePullRequest({
+        number: pr.number,
+        mode: mergeCfg.mode,
+        strategy: mergeCfg.strategy,
+        commitHeadline,
+        commitBody,
+      })
+      .catch(rethrow(`${id} - PR merge error: `));
+    info('Pull Request Merge', mergeRes);
+
+    if (mergeRes === MergeResult.Merged && mergeCfg.delete_branch) {
+      await repo.deleteBranch(branch).catch(rethrow(`${id} - Delete branch error: `));
+      info('Branch Deleted', `${name}@${branch}`);
+    }
+  }
+
+  info('Status', 'Complete');
+
+  return {
+    pullRequestUrl: pr.html_url,
+    syncedFiles: diff.map((d) => d.filename),
+  };
+};
+
+export type FailureControlParams = {
+  continueOnFailure: boolean;
+  /** Waited after a repository fails, before moving on to the next one. */
+  pause: () => Promise<void>;
+};
+
+export type FailureControl = {
+  /**
+   * Runs the synchronization of one repository. Returns false when it failed
+   * and the run must stop, after reporting the failure.
+   */
+  run: (sync: () => Promise<void>) => Promise<boolean>;
+  /**
+   * Retries, once, every synchronization that failed under
+   * `continue_on_failure`. Returns the failure message of the run when a
+   * retry failed too, or null.
+   */
+  retryFailures: () => Promise<string | null>;
+};
+
+export const createFailureControl = ({ continueOnFailure, pause }: FailureControlParams): FailureControl => {
+  const failures: (() => Promise<void>)[] = [];
+
+  return {
+    run: async (sync) => {
+      try {
+        await sync();
+      } catch (e) {
+        if (!continueOnFailure) {
+          logFailure(e, core.setFailed);
+          return false;
+        }
+        logFailure(e, core.warning, ' (will retry at the end of the run)');
+        info('Status', 'Failed — continuing with the next repository.');
+        failures.push(sync);
+        await pause();
+      }
+      return true;
+    },
+
+    retryFailures: async () => {
+      if (failures.length === 0) {
+        return null;
+      }
+
+      core.info('	');
+      core.info(`Retrying ${failures.length} failed repositor${failures.length === 1 ? 'y' : 'ies'}:`);
+
+      const unrecovered: string[] = [];
+      for (const sync of failures) {
+        core.info('	');
+        try {
+          await sync();
+        } catch (e) {
+          const summary = logFailure(e, core.error);
+          info('Status', 'Failed on retry.');
+          unrecovered.push(summary);
+        }
+      }
+
+      if (unrecovered.length === 0) {
+        return null;
+      }
+      return `${unrecovered.length} of ${failures.length} failed repositor${unrecovered.length === 1 ? 'y' : 'ies'} did not recover on retry:\n${unrecovered.join('\n')}`;
+    },
+  };
+};
