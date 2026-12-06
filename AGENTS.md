@@ -1,0 +1,199 @@
+# AGENTS.md
+
+This file provides guidance to coding agents when working with code in this repository.
+
+## Project Overview
+
+`files-sync-action` is a GitHub Action that synchronizes files across multiple repositories based on YAML configuration. It creates PRs to sync files, supports EJS templating, and offers flexible configuration for commits, branches, and pull requests.
+
+## Common Commands
+
+### Development
+
+```bash
+# Install dependencies (requires corepack)
+corepack enable pnpm
+pnpm i
+
+# Build the action (compiles to dist/index.js using @vercel/ncc)
+pnpm build
+
+# Run tests
+pnpm test
+pnpm test:watch
+
+# Type checking (tsrs, the Rust port of tsc)
+pnpm typecheck
+
+# Linting and formatting
+pnpm lint              # oxlint, including type-aware rules run by tsrs
+pnpm format            # oxlint --fix + oxfmt
+pnpm format:lint       # oxlint --fix only
+pnpm format:oxfmt      # oxfmt only
+
+# Code generation (inputs schema + docs)
+pnpm generate          # Runs generate:inputs, generate:docs, and format
+pnpm generate:inputs   # Generate input schema from TypeScript types
+pnpm generate:docs     # Generate documentation using gha-docgen
+```
+
+### Local Testing
+
+To test the action locally during development:
+
+1. Create `test.yaml` (gitignored) with your sync configuration
+2. Create `test.js` (gitignored) with environment setup:
+
+```javascript
+process.env['INPUT_GITHUB_TOKEN'] = '...';
+process.env['INPUT_CONFIG_FILE'] = 'test.yaml';
+process.env['INPUT_GITHUB_API_URL'] = 'https://api.github.com';
+process.env['INPUT_CONTINUE_ON_FAILURE'] = 'false';
+process.env['GITHUB_SERVER_URL'] = 'https://github.com';
+process.env['GITHUB_REPOSITORY'] = 'local/test';
+process.env['GITHUB_RUN_ID'] = '0';
+process.env['GITHUB_RUN_NUMBER'] = '0';
+await import('./dist/index.js');
+```
+
+3. Run: `pnpm build && node test.js`
+
+## Code Style
+
+### Language
+
+All code, comments, and documentation must be written in English:
+
+- Source code (TypeScript/JavaScript)
+- Inline comments and JSDoc comments
+- Commit messages
+- Pull request titles and descriptions
+- Documentation files (README.md, AGENTS.md, etc.)
+
+This ensures consistency and accessibility for international contributors.
+
+## Architecture
+
+### Core Flow (src/main.ts)
+
+The main execution flow:
+
+1. **Load Signing Key**: When the `gpg_*` inputs are set, read, decrypt and check the GPG key (`loadCommitSignature()` in `src/signing.ts`), failing before any repository is touched
+2. **Load Configuration**: Parse `.github/files-sync-config.yaml` (or custom path) using Zod schemas
+3. **Process Patterns**: Iterate through each pattern in the configuration
+4. **Resolve Files**: Expand file/directory paths, apply exclusions, optionally render with EJS templates
+5. **Repository Operations**: For each target repository (`syncRepository()` in `src/sync.ts`):
+   - Initialize repository
+   - Find existing PR
+   - Read whether the PR head (or, without a PR, the base branch) already has the synced content, comparing Git blob SHAs and modes from tree listings (`src/tree.ts`); without a PR and with the content there, stop without writing anything
+   - Create the branch when there is no PR
+   - Commit files (force mode overwrites from base, otherwise from head), unless the existing PR head already has the synced content
+   - Compare commits to detect changes
+   - Create/update PR, add labels/reviewers/assignees
+   - Optionally merge PR based on merge configuration
+6. **Output**: Return PR URLs and synced file list
+
+### Key Modules
+
+- **src/config.ts**: Zod schemas for configuration validation. Defines `Config`, `PatternConfig`, `SettingsConfig`, and related types
+- **src/github.ts**: GitHub API wrapper using Octokit. Returns `GitHubRepository` interface with methods for branches, commits, PRs, and merging
+- **src/octokit.ts**: `createOctokit()` builds the Octokit used by `src/github.ts`, with a `request` hook that retries each request after a dropped connection or a 5xx response and waits out primary, secondary and GraphQL rate limits with a warning; a request that runs out of retries fails with its original error
+- **src/inputs.ts**: GitHub Actions input parsing and validation
+- **src/signing.ts**: `loadCommitSignature()` checks the `gpg_*` inputs at startup, masks the key and passphrase, and decrypts the key once; `buildCommitSignature()` signs each commit with it
+- **src/sync.ts**: `syncRepository()` synchronizes one repository through a `GitHubRepository`, and `createFailureControl()` stops the run at a failure or, with `continue_on_failure`, retries failed repositories once at the end
+- **src/tree.ts**: Compares files with a tree listing without writing: `gitBlobSha()`, `hasFiles()` and `hasSameOtherFiles()`
+- **src/errors.ts**: `ContextError` for adding context to an error, and `formatError` for the failure log
+- **src/log.ts**: Log helpers shared by `src/main.ts` and `src/sync.ts`, including `logFailure()`
+- **src/utils.ts**: Utility functions including `merge()` for deep merging configs, `convertValidBranchName()`, and `splitCommitMessage()`
+- **src/constants.ts**: Default configurations for commits, branches, PRs, and merge settings
+
+### Async and Error Handling Patterns
+
+The codebase uses plain `async`/`await`, and failures are thrown:
+
+- A function that can fail returns its value (a `Promise` of it when async) and throws an `Error` on failure; there is no result wrapper to unpack
+- The `GitHubRepository` methods in `src/github.ts` reject with the original error (an Octokit `HttpError`, a `GraphqlResponseError`, ...), never a copy of its message
+- To add context, wrap the error in a `ContextError` (`src/errors.ts`), which keeps it as `cause`; in `src/main.ts` and `src/sync.ts`, `.catch(rethrow('<context>: '))` names the step that failed
+- `createFailureControl()` (`src/sync.ts`) catches the failure of each repository's sync, then either fails the run or, with `continue_on_failure`, retries that repository at the end
+- Failures are logged through `formatError`: the first line is the context and the error (with the method, path and status of an Octokit `HttpError`), one `caused by:` line follows per cause, and the stacks go to the debug log only. Request bodies and headers are never logged
+
+Example pattern:
+
+```typescript
+const existingPr = await repo
+  .findExistingPullRequestByBranch(branch)
+  .catch(rethrow(`${id} - Find existing pull request error: `));
+```
+
+### Configuration Inheritance
+
+Settings defined in `settings` are inherited by all `patterns`. Each pattern can override:
+
+- `commit`: Commit message format, prefix, subject
+- `branch`: Branch name format, prefix
+- `pull_request`: PR title, body, reviewers, assignees, labels, merge settings
+
+The `merge()` utility performs deep merging of configurations.
+
+### File Synchronization
+
+Files can be specified as:
+
+- Simple string: `"tsconfig.json"` (from and to are the same)
+- Detailed object: `{ from: "workflows/ci.yaml", to: ".github/workflows/ci.yaml", exclude: ["*.txt"] }`
+
+Directories are expanded using `fast-glob` and exclusions use `micromatch` patterns.
+
+### EJS Templates
+
+Templates are applied to:
+
+- File contents (if `template` object is provided in pattern)
+- Commit messages (`commit.format`, `commit.subject`)
+- Branch names (`branch.format`)
+- PR title and body (`pull_request.title`, `pull_request.body`)
+
+Available template variables vary by context (see README.md for details).
+
+## Build Process
+
+The action is compiled using `@vercel/ncc` which bundles all dependencies into `dist/index.js`. The `dist/` directory must be committed and stay in sync with source code. CI verifies this by checking for uncommitted changes after build.
+
+## Release Process
+
+Uses `semantic-release` with conventional commits:
+
+- Commits to `main` trigger automatic releases
+- Version bumps and GitHub releases are created automatically
+- Major version tags are updated using `semantic-release-major-tag`
+
+## Git Hooks
+
+Lefthook manages pre-commit and commit-msg hooks:
+
+- **pre-commit**: Runs oxfmt and oxlint on staged files
+- **commit-msg**: Validates commit messages with commitlint (conventional commits)
+
+Install with `pnpm prepare` (runs `lefthook install`).
+
+## Testing Strategy
+
+Tests use Vitest. The test suite covers:
+
+- Utility functions (src/utils.test.ts)
+- Failure log formatting (src/errors.test.ts)
+- Checking the signing inputs and signing commits with generated keys (src/signing.test.ts)
+- Retrying requests and waiting out rate limits against a fake `fetch` (src/octokit.test.ts)
+- Synchronizing one repository against a fake `GitHubRepository`, or against a fake GitHub REST API where its answers matter (such as the 404 for a listing of the empty tree), and continuing or retrying after a failure (src/sync.test.ts)
+- Configuration parsing and validation
+- E2E tests run in GitHub Actions (see .github/workflows/e2e.yaml)
+
+## Code Generation
+
+The `scripts/generate-inputs.ts` script uses `ts-morph` to:
+
+1. Parse TypeScript types from `src/inputs.ts`
+2. Generate the input schema in `action.yaml`
+3. Keep documentation in sync with code
+
+After modifying input types, run `pnpm generate` to update generated files.
