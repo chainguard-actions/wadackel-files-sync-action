@@ -18,6 +18,7 @@ Hardened by [Chainguard](https://www.chainguard.dev) from the upstream action at
 | v4.0.0 | [`v4.0.0`](https://github.com/chainguard-actions/wadackel-files-sync-action/tree/v4.0.0) | [`cf47cc4`](https://github.com/wadackel/files-sync-action/commit/cf47cc4f64ab9420dd905496638a913365e087d3) | [`HARDENING.md`](https://github.com/chainguard-actions/wadackel-files-sync-action/blob/v4.0.0/HARDENING.md) |
 | v4.0.1 | [`v4.0.1`](https://github.com/chainguard-actions/wadackel-files-sync-action/tree/v4.0.1) | [`bf84e6c`](https://github.com/wadackel/files-sync-action/commit/bf84e6cddf8f178a8265873e97f31620101df830) | [`HARDENING.md`](https://github.com/chainguard-actions/wadackel-files-sync-action/blob/v4.0.1/HARDENING.md) |
 | v4.0.2 | [`v4.0.2`](https://github.com/chainguard-actions/wadackel-files-sync-action/tree/v4.0.2) | [`80fcb2d`](https://github.com/wadackel/files-sync-action/commit/80fcb2d79aa9b44b23b9e2a742d3073a34c0c7bc) | [`HARDENING.md`](https://github.com/chainguard-actions/wadackel-files-sync-action/blob/v4.0.2/HARDENING.md) |
+| v4.2.0 | [`v4.2.0`](https://github.com/chainguard-actions/wadackel-files-sync-action/tree/v4.2.0) | [`58857ae`](https://github.com/wadackel/files-sync-action/commit/58857ae6afefe7908f53d26abf50dee5b42f130e) | [`HARDENING.md`](https://github.com/chainguard-actions/wadackel-files-sync-action/blob/v4.2.0/HARDENING.md) |
 
 ## Privacy
 
