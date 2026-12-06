@@ -1,6 +1,16 @@
 {
   "owner": "wadackel",
   "repo": "files-sync-action",
-  "version": "",
-  "url": "https://github.com/wadackel/files-sync-action"
+  "version": "v4.5.1",
+  "commit_sha": "677dae358dc9b81a4e1242f0bbd7f37fdba8af55",
+  "url": "https://github.com/wadackel/files-sync-action",
+  "policy_sha": "374911c4be584df24e6da57af2d990570ef0f859",
+  "test_policy_sha": "843adf9e4b8f85d0c08b27b9d0b09dd094b54702",
+  "test_agent_version": "2",
+  "harden_agent_version": "2",
+  "dist_artifact": {
+    "gcs_uri": "gs://patch-actions-node-artifacts/dist-artifacts/wadackel/files-sync-action/v4.5.1/sha256-fa66fb7a923c05eb7d20d3f221020f82de1875132cd17c241eb1b16ce82029b0.tar.gz",
+    "sha256": "fa66fb7a923c05eb7d20d3f221020f82de1875132cd17c241eb1b16ce82029b0",
+    "size_bytes": 1662845
+  }
 }
