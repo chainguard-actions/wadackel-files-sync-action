@@ -1,0 +1,14 @@
+name: setup-node
+
+runs:
+  using: composite
+  steps:
+    - uses: pnpm/action-setup@v5.0.0
+
+    - uses: actions/setup-node@v5.0.0
+      with:
+        node-version-file: '.node-version'
+        cache: 'pnpm'
+
+    - run: pnpm i --frozen-lockfile
+      shell: bash
